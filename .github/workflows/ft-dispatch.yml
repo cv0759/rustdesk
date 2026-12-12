@@ -1,0 +1,15 @@
+name: FT Custom Build
+
+on:
+  push:
+    branches:
+      - 1.5.0-custom-ft
+  workflow_dispatch:
+
+jobs:
+  build:
+    uses: ./.github/workflows/flutter-build.yml
+    secrets: inherit
+    with:
+      upload-artifact: true
+      upload-tag: "nightly"
