@@ -186,26 +186,38 @@ jobs:
 
       - name: Add Flutter bin to PATH
         # subosito/flutter-action v2.12.0 on current windows-2022 images can leave the
-        # flutter bin dir out of the PATH seen by later PowerShell steps. Resolve the
-        # real root from the action output (fallback to the known toolcache layout),
-        # persist it via GITHUB_PATH, and fail fast with diagnostics if missing.
+        # flutter bin dir out of the PATH seen by later PowerShell steps, and the SDK may
+        # be extracted one level deeper (e.g. .../stable-3.24.5-x64/flutter/bin). Resolve
+        # flutter.bat recursively, persist bin to GITHUB_PATH and root to GITHUB_ENV.
         shell: pwsh
         run: |
-          $root = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
-          if (-not $root -or -not (Test-Path (Join-Path $root 'bin\flutter.bat'))) {
-            $root = "C:\hostedtoolcache\windows\flutter\stable-${{ env.FLUTTER_VERSION }}-x64"
+          $ver = "${{ env.FLUTTER_VERSION }}"
+          $candidates = @(
+            "${{ steps.flutter.outputs['CACHE-PATH'] }}",
+            "C:\hostedtoolcache\windows\flutter\stable-$ver-x64",
+            "C:\hostedtoolcache\windows\flutter\$ver\x64",
+            "C:\hostedtoolcache\windows\flutter"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+          Write-Host "Candidate roots:"
+          $candidates | ForEach-Object { Write-Host "  $_" }
+          $bat = $null
+          foreach ($r in $candidates) {
+            $hit = Get-ChildItem -Path $r -Filter flutter.bat -Recurse -ErrorAction SilentlyContinue |
+              Sort-Object FullName | Select-Object -First 1
+            if ($hit) { $bat = $hit; break }
           }
-          $bin = Join-Path $root 'bin'
-          Write-Host "Flutter root: $root"
-          Write-Host "Flutter bin: $bin"
-          if (-not (Test-Path (Join-Path $bin 'flutter.bat'))) {
-            Write-Error "flutter.bat not found under $bin"
-            Get-ChildItem "C:\hostedtoolcache\windows\flutter" -Recurse -Filter flutter.bat -ErrorAction SilentlyContinue | Select-Object -First 5 -ExpandProperty FullName | Write-Host
+          if (-not $bat) {
+            Write-Error "flutter.bat not found under any candidate root"
             exit 1
           }
+          $bin = $bat.DirectoryName
+          $root = Split-Path $bin -Parent
+          Write-Host "Found flutter.bat: $($bat.FullName)"
+          Write-Host "FLUTTER_ROOT=$root"
+          "FLUTTER_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Add-Content -Path $env:GITHUB_PATH -Value $bin
           $env:PATH = "$bin;$env:PATH"
-          & (Join-Path $bin 'flutter.bat') --version
+          & $bat.FullName --version
 
       - name: Force arm64 Dart SDK + engine
         # The x64 SDK subosito installs bundles an x64 Dart with a matching engine-dart-sdk.stamp,
@@ -249,7 +261,10 @@ jobs:
           flutter precache --windows
           Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+          $engineDst = Join-Path $env:FLUTTER_ROOT "bin/cache/artifacts/engine/windows-x64-release"
+          New-Item -ItemType Directory -Force -Path $engineDst | Out-Null
+          Copy-Item -Path windows-x64-release/* -Destination $engineDst -Recurse -Force
+          Write-Host "Engine copied to $engineDst"
 
       - name: Patch flutter
         # x64 stays on Flutter 3.24.5, which needs the dropdown filter patch.
