@@ -184,40 +184,69 @@ jobs:
           flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
           architecture: x64
 
-      - name: Add Flutter bin to PATH
-        # subosito/flutter-action v2.12.0 on current windows-2022 images can leave the
-        # flutter bin dir out of the PATH seen by later PowerShell steps, and the SDK may
-        # be extracted one level deeper (e.g. .../stable-3.24.5-x64/flutter/bin). Resolve
-        # flutter.bat recursively, persist bin to GITHUB_PATH and root to GITHUB_ENV.
+      - name: Add Flutter bin to PATH (diagnose + self-heal)
+        # subosito/flutter-action can leave the SDK outside the expected path on some
+        # windows-2022 images, or extract it one level deeper. Use forward slashes in
+        # literal paths (YAML double-quoted "\f" would become a form-feed char). Search
+        # broadly for flutter.bat; if absent, download the pinned stable SDK ourselves.
+        # Persist bin to GITHUB_PATH and root to GITHUB_ENV for engine/patch/build steps.
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          Write-Host '=== Flutter discovery ==='
+          Write-Host "RUNNER_TOOL_CACHE=$env:RUNNER_TOOL_CACHE"
+          Write-Host "RUNNER_TEMP=$env:RUNNER_TEMP"
+          Write-Host "GITHUB_WORKSPACE=$env:GITHUB_WORKSPACE"
+          Write-Host "FLUTTER_VERSION=${{ env.FLUTTER_VERSION }}"
+          Write-Host 'flutter-action outputs: ${{ toJson(steps.flutter.outputs) }}'
+          Write-Host "PATH=$env:PATH"
+          Write-Host '--- where.exe flutter ---'
+          where.exe flutter 2>&1 | ForEach-Object { Write-Host $_ }
           $ver = "${{ env.FLUTTER_VERSION }}"
-          $candidates = @(
+          $roots = @(
             "${{ steps.flutter.outputs['CACHE-PATH'] }}",
-            "C:\hostedtoolcache\windows\flutter\stable-$ver-x64",
-            "C:\hostedtoolcache\windows\flutter\$ver\x64",
-            "C:\hostedtoolcache\windows\flutter"
-          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
-          Write-Host "Candidate roots:"
-          $candidates | ForEach-Object { Write-Host "  $_" }
+            "$env:RUNNER_TOOL_CACHE/flutter",
+            'C:/hostedtoolcache/windows/flutter',
+            "$env:RUNNER_TEMP/flutter",
+            "$env:GITHUB_WORKSPACE/flutter",
+            'C:/flutter',
+            'C:/src/flutter',
+            'C:/tools/flutter'
+          ) | Where-Object { $_ } | Select-Object -Unique
           $bat = $null
-          foreach ($r in $candidates) {
-            $hit = Get-ChildItem -Path $r -Filter flutter.bat -Recurse -ErrorAction SilentlyContinue |
+          foreach ($r in $roots) {
+            if (-not (Test-Path -LiteralPath $r)) { Write-Host "MISSING: $r"; continue }
+            Write-Host "SEARCH: $r"
+            $hit = Get-ChildItem -LiteralPath $r -Filter flutter.bat -Recurse -File -Force -ErrorAction SilentlyContinue |
               Sort-Object FullName | Select-Object -First 1
-            if ($hit) { $bat = $hit; break }
+            if ($hit) { $bat = $hit.FullName; Write-Host "FOUND: $bat"; break }
           }
           if (-not $bat) {
-            Write-Error "flutter.bat not found under any candidate root"
-            exit 1
+            Write-Host '=== tool cache tree (first 80 entries) ==='
+            $tc = "$env:RUNNER_TOOL_CACHE/flutter"
+            if (Test-Path -LiteralPath $tc) {
+              Get-ChildItem -LiteralPath $tc -Recurse -Force -ErrorAction SilentlyContinue |
+                Select-Object -First 80 -ExpandProperty FullName | ForEach-Object { Write-Host $_ }
+            }
+            Write-Host "=== self-heal: download Flutter $ver ==="
+            $zip = Join-Path $env:RUNNER_TEMP "flutter-$ver.zip"
+            $dest = 'C:/flutter-sdk'
+            $url = "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_$ver-stable.zip"
+            Write-Host "GET $url"
+            Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+            if (Test-Path -LiteralPath $dest) { Remove-Item -Recurse -Force $dest }
+            Expand-Archive -Path $zip -DestinationPath $dest -Force
+            $bat = Join-Path $dest 'flutter/bin/flutter.bat'
+            if (-not (Test-Path -LiteralPath $bat)) { Write-Error "self-heal failed: $bat missing"; exit 1 }
           }
-          $bin = $bat.DirectoryName
+          $bin = Split-Path $bat -Parent
           $root = Split-Path $bin -Parent
-          Write-Host "Found flutter.bat: $($bat.FullName)"
           Write-Host "FLUTTER_ROOT=$root"
           "FLUTTER_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Add-Content -Path $env:GITHUB_PATH -Value $bin
           $env:PATH = "$bin;$env:PATH"
-          & $bat.FullName --version
+          & $bat --version
 
       - name: Force arm64 Dart SDK + engine
         # The x64 SDK subosito installs bundles an x64 Dart with a matching engine-dart-sdk.stamp,
