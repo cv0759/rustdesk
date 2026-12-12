@@ -184,6 +184,29 @@ jobs:
           flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
           architecture: x64
 
+      - name: Add Flutter bin to PATH
+        # subosito/flutter-action v2.12.0 on current windows-2022 images can leave the
+        # flutter bin dir out of the PATH seen by later PowerShell steps. Resolve the
+        # real root from the action output (fallback to the known toolcache layout),
+        # persist it via GITHUB_PATH, and fail fast with diagnostics if missing.
+        shell: pwsh
+        run: |
+          $root = "${{ steps.flutter.outputs['CACHE-PATH'] }}"
+          if (-not $root -or -not (Test-Path (Join-Path $root 'bin\flutter.bat'))) {
+            $root = "C:\hostedtoolcache\windows\flutter\stable-${{ env.FLUTTER_VERSION }}-x64"
+          }
+          $bin = Join-Path $root 'bin'
+          Write-Host "Flutter root: $root"
+          Write-Host "Flutter bin: $bin"
+          if (-not (Test-Path (Join-Path $bin 'flutter.bat'))) {
+            Write-Error "flutter.bat not found under $bin"
+            Get-ChildItem "C:\hostedtoolcache\windows\flutter" -Recurse -Filter flutter.bat -ErrorAction SilentlyContinue | Select-Object -First 5 -ExpandProperty FullName | Write-Host
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          $env:PATH = "$bin;$env:PATH"
+          & (Join-Path $bin 'flutter.bat') --version
+
       - name: Force arm64 Dart SDK + engine
         # The x64 SDK subosito installs bundles an x64 Dart with a matching engine-dart-sdk.stamp,
         # so update_dart_sdk.ps1 short-circuits (stamp matches -> return) and keeps x64 Dart;
